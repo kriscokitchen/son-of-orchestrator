@@ -1,38 +1,37 @@
 #!/usr/bin/env python3
-"""Запись в status.json из окна тикета — короткой командой, под блокировкой.
+"""Запись в status.json из окна тикета и основного окна — короткой командой, под блокировкой.
 
-Окна тикетов идут параллельно и пишут в один status.json. Модель, которая
-правит JSON руками, читает файл, думает минуту и пишет обратно — всё, что за эту
-минуту записало соседнее окно, пропадает. Здесь чтение и запись занимают
-миллисекунды и идут под файлом-замком. Заодно окну не нужно читать весь
-status.json ради одной записи: он растёт на тысячи строк за несколько итераций.
+Окна тикетов идут параллельно и пишут в один status.json. Чтение, правка,
+атомарная запись и перерисовка dashboard.html занимают миллисекунды и идут под
+файлом-замком.
 
+    python3 status.py init --project "…" --brief "…" [--title "…"] [--scripts "…"] [--force]
+                                               создать .orchestrator/status.json и дашборд
+    python3 status.py sync                     проверить status.json и перерисовать дашборд
     python3 status.py show T25                 тикет, его зависимости, проверка проекта
-    python3 status.py start T25                в работу, время старта, номер попытки; откажет,
-                                               если окно идёт на усилии ниже нужного тикету
-        --effort-ok "причина"                  стартовать ниже: выше не пускает модель или лимит
-        --agent                                тикет ушёл фоновому агенту с effort из show
-    python3 status.py ran T25 medium           на каком усилии шёл фоновый агент — из его отчёта
-    python3 status.py floor                    нижняя ступень усилия — уровень этого окна,
-                                               то есть тот, на котором работает человек
+    python3 status.py start T25 [--agent]      в работу, новая сессия времени, номер попытки
+    python3 status.py pause T25                пауза тикета (сессия закрыта, state=doing)
+    python3 status.py ping T25                 отметить активность (обрезка сна >30 мин)
+    python3 status.py resume [T25] [ответ]     снять тикет с паузы или снять hold проекта
     python3 status.py check T25 3 pass         пункт приёмки 3: pass | fail | pending
-    python3 status.py done T25 --commit abc123 закрыть; откажет, если не все пункты pass
+    python3 status.py done T25 [--commit hash] [--mins N]
+                                               закрыть; откажет, если не все пункты pass
     python3 status.py fail T25 "причина"       упал, причина одной строкой
     python3 status.py wait T25 "вопрос" --option "А" --option "Б"
                                                ждёт решения человека, обратно в todo
     python3 status.py answer T25 "ответ"       человек ответил: вопрос снят
+    python3 status.py hold --who "…" --what "…" [--file "…"] [--q "…"]
+                                               пауза согласования проекта
+    python3 status.py unhold [ответ]           снять паузу согласования проекта
     python3 status.py about [T25 …]            блок «что считать готовым, зачем, почему так»
-                                               и строка «Усилие» из файла тикета; без номеров —
-                                               вся итерация
     python3 status.py summary "текст"          описание проекта своими словами
     python3 status.py mode ask|run             фоном: спрашивать после волны | вести до конца
     python3 status.py wave "итог" [--stop]     итог волны; в режиме ask — ждать ответа
     python3 status.py go                       человек ответил на итог волны: можно дальше
-    python3 status.py phase 4                  фаза текущей итерации; Фазы 3 и 6 (дизайн)
-                                               откажут, если окно ниже high
-        --effort-ok "причина"                  начать дизайн-фазу ниже high: выше не пускает модель
+    python3 status.py phase 0..6|1.5 [--force] фаза текущей итерации (1.5 — ресерч)
 
-Путь к проекту — текущая папка или --root.
+Путь к проекту — текущая папка или --root. Флаг --no-render или переменная
+SOFO_NO_RENDER=1 отключают перерисовку dashboard.html.
 """
 from __future__ import annotations
 
@@ -50,8 +49,16 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import state  # noqa: E402
 
 
+def _now_dt() -> datetime:
+    return datetime.now().astimezone()
+
+
+def _iso(dt: datetime) -> str:
+    return dt.isoformat(timespec="seconds")
+
+
 def now() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
+    return _iso(_now_dt())
 
 
 class Lock:
@@ -61,6 +68,7 @@ class Lock:
         self.path = path
 
     def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         deadline = time.time() + 15
         while True:
             try:
@@ -87,13 +95,23 @@ class Lock:
             pass
 
 
-def write(path: pathlib.Path, data: dict) -> None:
+def write(path: pathlib.Path, data: dict, render: bool = True) -> None:
     data["updated"] = now()
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".status-", suffix=".json")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-    os.replace(tmp, path)  # атомарно: читатель видит или старый файл, или новый
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)  # атомарно: читатель видит или старый файл, или новый
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    if render and os.environ.get("SOFO_NO_RENDER") != "1":
+        import dashboard
+        dashboard.render_safe(path.parent.parent, data)
 
 
 def find(data: dict, tid: str) -> dict:
@@ -103,57 +121,93 @@ def find(data: dict, tid: str) -> dict:
     sys.exit(f"Тикета {tid} нет в status.json.")
 
 
+# ── сессии времени ───────────────────────────────────────────────────────────
+
+def _close_open_sessions(t: dict, now_dt: datetime) -> bool:
+    """Закрывает открытые сессии тикета. Возвращает True, если был обрезан простой >30 мин."""
+    trimmed = False
+    ts = _iso(now_dt)
+    for s in t.get("sessions") or []:
+        if isinstance(s, dict) and s.get("end") is None:
+            if state.close_stale_session(s, now_dt):
+                trimmed = True
+            else:
+                s["last_ping"] = ts
+                s["end"] = ts
+    return trimmed
+
+
+def _open_session(t: dict, now_dt: datetime) -> dict:
+    """Закрывает старую открытую сессию (если была) и открывает новую с now_dt."""
+    _close_open_sessions(t, now_dt)
+    ts = _iso(now_dt)
+    sess = {"start": ts, "last_ping": ts, "end": None, "trimmed": False}
+    t.setdefault("sessions", []).append(sess)
+    return sess
+
+
+def _touch_session(t: dict, now_dt: datetime) -> bool:
+    """Обновляет last_ping на открытой сессии; при простое >30 мин обрезает и открывает новую."""
+    ts = _iso(now_dt)
+    sessions = t.get("sessions")
+    if not isinstance(sessions, list) or not sessions:
+        if t.get("state") == "doing" and not t.get("paused"):
+            st = t.get("started") or ts
+            s = {"start": st, "last_ping": st, "end": None, "trimmed": False}
+            t["sessions"] = [s]
+            if state.close_stale_session(s, now_dt):
+                t["sessions"].append({"start": ts, "last_ping": ts, "end": None, "trimmed": False})
+                return True
+            s["last_ping"] = ts
+        return False
+    open_sess = next((s for s in reversed(sessions) if isinstance(s, dict) and s.get("end") is None), None)
+    if open_sess is None:
+        return False
+    if state.close_stale_session(open_sess, now_dt):
+        sessions.append({"start": ts, "last_ping": ts, "end": None, "trimmed": False})
+        return True
+    open_sess["last_ping"] = ts
+    return False
+
+
+# ── блок о тикете ────────────────────────────────────────────────────────────
+
 # «Что делать» — прежнее название первой строки (2.1): такие тикеты тоже читаются.
+# «Усилие» из старых тикетов v2.x распознаётся как отдельная метка и тихо отбрасывается,
+# чтобы не приклеиться хвостом к «Почему так».
 ABOUT = (("what", "Что считать готовым"), ("why", "Зачем"), ("how", "Почему так"))
-OLD = {"что делать": "what", "усилие": "effort"}
-LABEL = re.compile(r"^\s*(?:[-*]\s+)?\**\s*(Что считать готовым|Что делать|Зачем|Почему так|Усилие)\s*\**\s*:\s*\**\s*(.*)$", re.I)
-EFFORT = re.compile(r"^`?([a-z]+)`?\s*(?:[—–-]+\s*)?(.*)$", re.I)
+OLD = {"что делать": "what", "усилие": "_ignore"}
+LABEL = re.compile(
+    r"^\s*(?:[-*]\s+)?\**\s*(Что считать готовым|Что делать|Зачем|Почему так|Усилие)\s*\**\s*:\s*\**\s*(.*)$",
+    re.I,
+)
 
 
 def read_about(path: pathlib.Path) -> dict:
-    """Блок из начала файла тикета: три строки и «Усилие». Строка может
-    переноситься: продолжение идёт до пустой строки, заголовка или следующей метки."""
+    """Блок из начала файла тикета: три строки. Строка может переноситься:
+    продолжение идёт до пустой строки, заголовка или следующей метки."""
     keys = {**{label.lower(): key for key, label in ABOUT}, **OLD}
     out, cur = {}, None
     for line in path.read_text(encoding="utf-8").splitlines():
         m = LABEL.match(line)
-        if m and keys[m.group(1).lower()] not in out:
-            cur = keys[m.group(1).lower()]
-            out[cur] = m.group(2).strip()
+        if m:
+            k = keys[m.group(1).lower()]
+            if k == "_ignore":
+                cur = None
+            elif k not in out:
+                cur = k
+                out[cur] = m.group(2).strip()
+            else:
+                cur = None
         elif cur and line.strip() and not line.lstrip().startswith("#"):
             out[cur] += " " + line.strip()
         else:
             cur = None
             if out and line.startswith("## "):
                 break  # блок кончился: ниже тело тикета
-        if len(out) == 4 and cur is None:
+        if len(out) == 3 and cur is None:
             break
     return {k: v.strip(" *") for k, v in out.items() if v.strip(" *")}
-
-
-def parse_effort(text: str) -> tuple[str, str]:
-    """«high — правит src/plan.js из T12» → ("high", "правит src/plan.js из T12")."""
-    m = EFFORT.match(text.strip())
-    return (m.group(1).lower(), m.group(2).strip()) if m else ("", text.strip())
-
-
-def window_effort() -> str | None:
-    """Уровень, на котором идёт это окно или этот фоновый агент. Claude Code кладёт
-    его в окружение Bash уже после тихого понижения под модель; в других агентах
-    переменной нет — уровень неизвестен."""
-    v = (os.environ.get("CLAUDE_EFFORT") or "").strip().lower()
-    return v if v in state.LEVELS else None
-
-
-def raise_hint(need: str) -> str:
-    """Как поднять уровень окна, не испортив человеку настройки по умолчанию."""
-    pinned = os.environ.get("CLAUDE_CODE_EFFORT_LEVEL")
-    if pinned:
-        return (f"Уровень зафиксирован переменной CLAUDE_CODE_EFFORT_LEVEL={pinned}, /effort её "
-                f"не перебьёт: открой окно без неё. ")
-    return (f"Подними его только для этого окна: /effort → {need} → клавиша s. Не набирай "
-            f"«/effort {need}» текстом: так уровень сохранится по умолчанию для всех будущих "
-            f"окон. ")
 
 
 def show(root: pathlib.Path, data: dict, tid: str) -> None:
@@ -167,39 +221,28 @@ def show(root: pathlib.Path, data: dict, tid: str) -> None:
     for key, label in ABOUT:
         if about.get(key):
             print(f"{label.lower()}: {about[key]}")
-    e, need = t.get("effort") or {}, state.effort_need(t, state.effort_floor(data))
-    if need:
-        print(f"усилие: {e['level']}" + (f" — {e['why']}" if e.get("why") else ""))
-        if need != e["level"]:
-            at = state.LEVELS.index
-            plain = state.effort_need({**t, "design": False})  # уровень и подъём после падений
-            floor = state.effort_floor(data)
-            why = []
-            if plain != e["level"]:
-                why.append("поднят после падения")
-            if floor and at(floor) > at(plain):
-                why.append("не ниже уровня, на котором работает человек")
-            if t.get("design") and at(state.DESIGN) > max(at(plain), at(floor) if floor else -1):
-                why.append(f"дизайн — не ниже {state.DESIGN}")
-            print(f"сейчас нужно: {need} — {', '.join(why)}")
-        have = window_effort()
-        if state.effort_below(have, need):
-            print(f"УСИЛИЕ НИЖЕ НУЖНОГО: это окно на {have}, тикет просит {need}. "
-                  + raise_hint(need))
-        elif have is None:
-            print("уровень этого окна неизвестен: переменной CLAUDE_EFFORT нет")
     if state.asking(t):
         print(f"ЖДЁТ РЕШЕНИЯ: {t['ask']['question']}")
         for i, o in enumerate(t["ask"].get("options") or [], 1):
             print(f"  {i}. {o}")
+    appr = data.get("approval") or {}
+    if appr.get("state") == "waiting":
+        print(f"ПРОЕКТ НА ПАУЗЕ СОГЛАСОВАНИЯ: ждём {appr.get('who', '?')} — {appr.get('what', '')}")
     print(f"итерация {it}" + (f": {title}" if title else "")
           + (f" (текущая {state.current(data)})" if it != state.current(data) else ""))
-    print(f"состояние {t.get('state', 'todo')}, попыток {t.get('attempts', 0)}")
+    mins = state.active_minutes(t)
+    st_line = f"состояние {t.get('state', 'todo')}"
+    if t.get("paused"):
+        st_line += " (на паузе)"
+    st_line += f", попыток {t.get('attempts', 0)}"
+    if mins is not None:
+        st_line += f", активное время {mins} мин"
+    print(st_line)
     f = state.ticket_file(root, tid)
     print(f"файл тикета: {f.relative_to(root) if f else 'не найден'}")
     deps = [d for d in (t.get("deps") or []) if d != state.ALL]
     if state.ALL in (t.get("deps") or []):
-        deps += [x["id"] for x in data["tickets"]
+        deps += [x["id"] for x in data.get("tickets", [])
                  if state.it_of(x) == it and x["id"] != tid and state.ALL not in (x.get("deps") or [])]
     if deps:
         print("зависит от: " + ", ".join(
@@ -210,7 +253,7 @@ def show(root: pathlib.Path, data: dict, tid: str) -> None:
     print("файлы:")
     for p in t.get("files") or []:
         print(f"  {p}")
-    doing = [x for x in data["tickets"] if x.get("state") == "doing" and x["id"] != tid]
+    doing = [x for x in data.get("tickets", []) if x.get("state") == "doing" and x["id"] != tid]
     for x in doing:
         common = state.overlap(t.get("files"), x.get("files"))
         if common:
@@ -227,91 +270,228 @@ def show(root: pathlib.Path, data: dict, tid: str) -> None:
         print(f"проверка поведения: {tools['probe']} <шаги>")
 
 
+def _do_unhold(data: dict, answer_text: str) -> str:
+    appr = data.get("approval")
+    if not isinstance(appr, dict):
+        appr = {}
+        data["approval"] = appr
+    appr["state"] = "resolved"
+    appr["resolved_at"] = now()
+    appr["answer"] = answer_text.strip()
+    return "пауза согласования снята" + (f": {appr['answer']}" if appr["answer"] else "")
+
+
+def _ensure_gitignore(orch_dir: pathlib.Path) -> None:
+    gi = orch_dir / ".gitignore"
+    existing = gi.read_text(encoding="utf-8").splitlines() if gi.exists() else []
+    changed = False
+    for entry in ("_scripts/", "*.lock"):
+        if entry not in existing:
+            existing.append(entry)
+            changed = True
+    if changed or not gi.exists():
+        gi.write_text("\n".join(existing) + "\n", encoding="utf-8")
+
+
 def main() -> None:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--no-render", action="store_true", default=argparse.SUPPRESS,
+                        help="не перерисовывать dashboard.html")
+
     ap = argparse.ArgumentParser(description="Запись в status.json из окна тикета")
     ap.add_argument("--root", default=".", help="корень проекта")
+    ap.add_argument("--no-render", action="store_true", default=False,
+                    help="не перерисовывать dashboard.html")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("show").add_argument("ticket")
-    s = sub.add_parser("start")
+
+    ini = sub.add_parser("init", parents=[common])
+    ini.add_argument("--project", required=True, help="название проекта")
+    ini.add_argument("--brief", required=True, help="исходный бриф")
+    ini.add_argument("--title", help="название первой итерации")
+    ini.add_argument("--scripts", help="путь к скриптам навыка")
+    ini.add_argument("--force", action="store_true", help="перезаписать существующий status.json")
+
+    sub.add_parser("sync", parents=[common])
+    sub.add_parser("show", parents=[common]).add_argument("ticket")
+
+    s = sub.add_parser("start", parents=[common])
     s.add_argument("ticket")
-    s.add_argument("--effort-ok", metavar="ПРИЧИНА",
-                   help="стартовать на усилии ниже нужного: выше не пускает модель или лимит")
-    s.add_argument("--agent", action="store_true",
-                   help="тикет ушёл фоновому агенту, которому передан нужный effort")
-    c = sub.add_parser("check")
+    s.add_argument("--agent", action="store_true", help="тикет запущен фоновым агентом")
+
+    sub.add_parser("pause", parents=[common]).add_argument("ticket")
+    sub.add_parser("ping", parents=[common]).add_argument("ticket")
+    sub.add_parser("resume", parents=[common]).add_argument("args", nargs="*")
+
+    c = sub.add_parser("check", parents=[common])
     c.add_argument("ticket")
     c.add_argument("n", type=int)
     c.add_argument("result", choices=("pass", "fail", "pending"))
-    d = sub.add_parser("done")
+
+    d = sub.add_parser("done", parents=[common])
     d.add_argument("ticket")
     d.add_argument("--commit")
+    d.add_argument("--mins", type=int, help="явное активное время тикета в минутах")
+
     for name in ("fail", "wait", "answer"):
-        p = sub.add_parser(name)
+        p = sub.add_parser(name, parents=[common])
         p.add_argument("ticket")
         p.add_argument("reason")
         if name == "wait":
             p.add_argument("--option", action="append", default=[], help="вариант ответа")
-    sub.add_parser("about").add_argument("tickets", nargs="*")
-    r = sub.add_parser("ran")
-    r.add_argument("ticket")
-    r.add_argument("level", choices=state.LEVELS)
-    sub.add_parser("summary").add_argument("text")
-    sub.add_parser("mode").add_argument("mode", choices=("ask", "run"))
-    w = sub.add_parser("wave")
+
+    h = sub.add_parser("hold", parents=[common])
+    h.add_argument("--who", required=True, help="от кого ждём согласования")
+    h.add_argument("--what", required=True, help="что согласовываем")
+    h.add_argument("--file", help="путь к файлу питча или документа")
+    h.add_argument("--q", action="append", default=[], help="вопрос к согласованию (до 5 штук)")
+
+    uh = sub.add_parser("unhold", parents=[common])
+    uh.add_argument("answer", nargs="*", help="ответ или решение")
+
+    sub.add_parser("about", parents=[common]).add_argument("tickets", nargs="*")
+    sub.add_parser("summary", parents=[common]).add_argument("text")
+    sub.add_parser("mode", parents=[common]).add_argument("mode", choices=("ask", "run"))
+
+    w = sub.add_parser("wave", parents=[common])
     w.add_argument("text")
     w.add_argument("--stop", action="store_true", help="остановиться и ждать ответа и в режиме run")
-    sub.add_parser("go")
-    sub.add_parser("floor")
-    ph = sub.add_parser("phase")
-    ph.add_argument("n", type=int)
-    ph.add_argument("--effort-ok", metavar="ПРИЧИНА",
-                    help="начать дизайн-фазу ниже high: выше не пускает модель или лимит")
+
+    sub.add_parser("go", parents=[common])
+
+    ph = sub.add_parser("phase", parents=[common])
+    ph.add_argument("n", help="номер фазы: 0..6 или 1.5 (ресерч)")
+    ph.add_argument("--force", action="store_true", help="переключить фазу, даже если проект на hold")
+
     args = ap.parse_args()
 
     root = pathlib.Path(args.root).resolve()
-    path = state.orch(root) / "status.json"
+    orch_dir = state.orch(root)
+    path = orch_dir / "status.json"
+    do_render = not bool(getattr(args, "no_render", False))
 
     if args.cmd == "show":
         show(root, state.load(root), args.ticket)
         return
 
+    if args.cmd == "init":
+        orch_dir.mkdir(parents=True, exist_ok=True)
+        with Lock(path.with_suffix(".lock")):
+            if path.exists() and not args.force:
+                sys.exit(f"{path} уже существует. Для перезаписи укажи --force.")
+            (orch_dir / "iterations" / "i1").mkdir(parents=True, exist_ok=True)
+            _ensure_gitignore(orch_dir)
+            ts = now()
+            data: dict = {
+                "project": args.project.strip(),
+                "brief": args.brief.strip(),
+                "iteration": 1,
+                "iterations": {"1": {"title": args.title.strip()}} if args.title else {},
+                "phase": {"current": 0, "name": state.PHASES[0], "started": ts},
+                "tickets": [],
+                "requirements": [],
+                "tools": {},
+                "created": ts,
+                "updated": ts,
+            }
+            if args.scripts:
+                data["scripts"] = args.scripts.strip()
+            write(path, data, render=do_render)
+            print(f"инициализирован прогон: {data['project']} ({path})")
+        return
+
     with Lock(path.with_suffix(".lock")):
         data = state.load(root)  # читаем под замком: всё, что успели записать другие окна
-        if args.cmd == "phase":
-            if not 0 <= args.n < len(state.PHASES):
-                sys.exit(f"Фазы {args.n} нет: 0–{len(state.PHASES) - 1}.")
-            data["phase"] = {"current": args.n, "name": state.PHASES[args.n], "started": now()}
-            if args.n in state.DESIGN_PHASES:
-                # Направление и финишная проработка решают, как будет выглядеть
-                # продукт, — на низком уровне их делают по первой пришедшей идее.
-                have = window_effort()
-                if state.effort_below(have, state.DESIGN):
-                    if not args.effort_ok:
-                        sys.exit(f"Фаза {args.n} ({state.PHASES[args.n]}) не начата: дизайн идёт не ниже "
-                                 f"{state.DESIGN}, а это окно на {have}. " + raise_hint(state.DESIGN)
-                                 + f"Потом повтори. Выше не пускает модель или ограничение — "
-                                 f"status.py phase {args.n} --effort-ok \"причина\".")
-                    data["phase"]["override"] = args.effort_ok
-                data["phase"]["effort"] = have
-            write(path, data)
-            print(f"фаза {args.n}: {state.PHASES[args.n]}")
+
+        if args.cmd == "sync":
+            errs = state.validate(data)
+            if errs:
+                for err in errs:
+                    print(f"ОШИБКА: {err}", file=sys.stderr)
+                sys.exit(1)
+            if do_render and os.environ.get("SOFO_NO_RENDER") != "1":
+                import dashboard
+                dashboard.render_safe(root, data)
+            print("status.json валиден, dashboard.html обновлён")
             return
+
+        if args.cmd == "phase":
+            appr = data.get("approval") or {}
+            if appr.get("state") == "waiting" and not args.force:
+                who = appr.get("who") or "участника"
+                what = appr.get("what") or "согласования"
+                sys.exit(
+                    f"Проект на паузе согласования: ждём {who} ({what}). "
+                    f"Сними паузу командой status.py unhold \"ответ\" (или status.py resume \"ответ\"), "
+                    f"либо принудительно: status.py phase {args.n} --force."
+                )
+            val = str(args.n).strip()
+            if val == "1.5":
+                data["phase"] = {
+                    "current": 1,
+                    "sub": "research",
+                    "name": "Ресерч перед спекой",
+                    "started": now(),
+                }
+                write(path, data, render=do_render)
+                print("фаза 1.5: Ресерч перед спекой")
+                return
+            try:
+                num = int(val)
+            except ValueError:
+                sys.exit(f"Неизвестная фаза {val!r}: допустимы 0–{len(state.PHASES) - 1} или 1.5.")
+            if not 0 <= num < len(state.PHASES):
+                sys.exit(f"Фазы {num} нет: 0–{len(state.PHASES) - 1} или 1.5.")
+            data["phase"] = {"current": num, "name": state.PHASES[num], "started": now()}
+            write(path, data, render=do_render)
+            print(f"фаза {num}: {state.PHASES[num]}")
+            return
+
+        if args.cmd == "hold":
+            qs = [q.strip() for q in (args.q or []) if q.strip()]
+            if len(qs) > 5:
+                sys.exit("Вопросов в hold не больше 5.")
+            data["approval"] = {
+                "state": "waiting",
+                "who": args.who.strip(),
+                "what": args.what.strip(),
+                "file": args.file.strip() if args.file else None,
+                "questions": qs,
+                "since": now(),
+            }
+            write(path, data, render=do_render)
+            print(f"пауза согласования: ждём {data['approval']['who']} — {data['approval']['what']}")
+            return
+
+        if args.cmd == "unhold":
+            msg = _do_unhold(data, " ".join(args.answer or []))
+            write(path, data, render=do_render)
+            print(msg)
+            return
+
+        if args.cmd == "resume":
+            tokens = list(args.args or [])
+            ticket_ids = {t.get("id") for t in data.get("tickets", []) if isinstance(t, dict)}
+            if tokens and tokens[0] in ticket_ids:
+                t = find(data, tokens[0])
+                now_dt = _now_dt()
+                t["paused"] = False
+                if t.get("state") != "done":
+                    t["state"] = "doing"
+                _open_session(t, now_dt)
+                write(path, data, render=do_render)
+                print(f"{t['id']} продолжен")
+            else:
+                msg = _do_unhold(data, " ".join(tokens))
+                write(path, data, render=do_render)
+                print(msg)
+            return
+
         if args.cmd == "summary":
             data["summary"] = args.text.strip()
-            write(path, data)
+            write(path, data, render=do_render)
             print("описание проекта записано")
             return
-        if args.cmd == "floor":
-            have = window_effort()
-            if have is None:
-                sys.exit("Уровень этого окна неизвестен (переменной CLAUDE_EFFORT нет): "
-                         "нижняя ступень не записана, тикеты пойдут по правилам нарезки.")
-            data["effort_floor"] = have
-            write(path, data)
-            got = state.effort_floor(data)
-            print(f"нижняя ступень усилия: {got}" + (f" (окно на {have}, выше xhigh пол не держим)"
-                                                      if got != have else ""))
-            return
+
         if args.cmd in ("mode", "wave", "go"):
             bg = data.setdefault("background", {})
             if args.cmd == "mode":
@@ -332,129 +512,97 @@ def main() -> None:
             else:
                 bg["waiting"] = False
                 msg = "можно запускать следующую волну"
-            write(path, data)
+            write(path, data, render=do_render)
             print(msg)
             return
+
         if args.cmd == "about":
             cur = state.current(data)
             ids = args.tickets or [t["id"] for t in data.get("tickets", []) if state.it_of(t) == cur]
-            missing, bad = [], []
+            missing = []
             for tid in ids:
                 t = find(data, tid)
                 f = state.ticket_file(root, tid)
                 about = read_about(f) if f else {}
-                raw = about.pop("effort", None)
                 if about:
                     t["about"] = about
                 if len(about) < 3:
                     missing.append(tid + ("" if f else " (нет файла)"))
-                if raw is None:
-                    if f:
-                        bad.append(f"{tid}: нет строки «Усилие»")
-                    continue
-                level, why = parse_effort(raw)
-                if level not in state.LEVELS:
-                    bad.append(f"{tid}: «{level or raw}» — не уровень ({', '.join(state.LEVELS[1:])})")
-                elif level == "low":
-                    bad.append(f"{tid}: low тикетам не выдаётся — тикет идёт без человека, "
-                               "а на low модель пропускает проверки")
-                elif not why:
-                    bad.append(f"{tid}: у уровня {level} нет признака, по которому он выбран")
-                else:
-                    # bump и ran живут в json: файл тикета их не знает и не должен затирать.
-                    # Тикет переписали (уровень или признак другие) — это новое решение:
-                    # подъём за падения и запуски прежнего тикета к нему не относятся.
-                    old = t.get("effort") or {}
-                    if (old.get("level"), old.get("why")) != (level, why):
-                        old = {}
-                    t["effort"] = {**old, "level": level, "why": why}
-            write(path, data)
+            write(path, data, render=do_render)
             print(f"блок о тикете записан: {len(ids) - len(missing)} из {len(ids)}")
             if missing:
                 print("без полного блока «Что считать готовым / Зачем / Почему так»: " + ", ".join(missing))
-            for b in bad:
-                print("усилие не записано — " + b)
             return
 
         t = find(data, args.ticket)
+        now_dt = _now_dt()
         if args.cmd in ("start", "done", "fail"):
             t.pop("ask", None)  # вопрос снят: тикет пошёл дальше
+
         if args.cmd == "start":
-            need, e = state.effort_need(t, state.effort_floor(data)), t.get("effort")
-            have = None if args.agent else window_effort()
-            if not args.agent and not args.effort_ok and state.effort_below(have, need):
-                # Гейт: тикет, нарезанный под xhigh, на medium проверит меньше краёв
-                # и примет больше решений наугад — и выглядеть это будет как «готово».
-                sys.exit(f"{t['id']} не начат: тикет просит усилие {need}, а это окно идёт на "
-                         f"{have}. " + raise_hint(need) + "Потом повтори start. Выше не "
-                         f"пускает модель или ограничение — status.py start {t['id']} "
-                         f"--effort-ok \"причина\".")
-            if e is not None:
-                # У фонового агента уровень известен только из его отчёта (status.py ran):
-                # переданный параметр могла перебить переменная окружения или лимит.
-                if args.agent:
-                    e.pop("ran", None)
-                else:
-                    e["ran"] = have
-                if args.effort_ok and state.effort_below(have, need):
-                    e["override"] = args.effort_ok
-                else:
-                    e.pop("override", None)
+            ts = _iso(now_dt)
             t["state"] = "doing"
-            t["started"] = now()
+            t["started"] = ts
             t.pop("finished", None)
+            t["paused"] = False
+            _open_session(t, now_dt)
             t["attempts"] = int(t.get("attempts") or 0) + 1
             msg = f"{t['id']} в работе, попытка {t['attempts']}"
-        elif args.cmd == "ran":
-            need, e = state.effort_need(t, state.effort_floor(data)), t.get("effort")
-            if e is None:
-                sys.exit(f"У {t['id']} нет уровня усилия: записывать не к чему.")
-            e["ran"] = args.level
-            if state.effort_below(args.level, need):
-                e["override"] = "фоновый агент шёл ниже: переданный уровень перебила переменная или лимит"
-                msg = f"{t['id']} шёл на {args.level} при нужном {need} — скажи человеку в итоге волны"
+        elif args.cmd == "pause":
+            trimmed = _close_open_sessions(t, now_dt)
+            t["paused"] = True
+            msg = f"{t['id']} на паузе" + (" (простой обрезан)" if trimmed else "")
+        elif args.cmd == "ping":
+            if t.get("paused"):
+                msg = f"{t['id']} на паузе — сначала resume {t['id']}"
             else:
-                e.pop("override", None)
-                msg = f"{t['id']}: шёл на {args.level}"
+                trimmed = _touch_session(t, now_dt)
+                msg = f"{t['id']}: ping записан" + (" (простой обрезан, новая сессия)" if trimmed else "")
         elif args.cmd == "check":
             checks = t.get("checks") or []
             if not 1 <= args.n <= len(checks):
                 sys.exit(f"У {t['id']} пунктов приёмки {len(checks)}, пункта {args.n} нет.")
             checks[args.n - 1]["state"] = args.result
-            msg = f"{t['id']} пункт {args.n}: {args.result}"
+            trimmed = _touch_session(t, now_dt)
+            msg = f"{t['id']} пункт {args.n}: {args.result}" + (" (простой обрезан, новая сессия)" if trimmed else "")
         elif args.cmd == "done":
             left = [i for i, ch in enumerate(t.get("checks") or [], 1) if ch.get("state") != "pass"]
             if left:
                 # Закрытый тикет с непройденным пунктом — это «готово» о том, что не проверяли.
                 sys.exit(f"{t['id']} не закрыт: пункты {', '.join(map(str, left))} не pass.")
+            if args.mins is not None and args.mins < 0:
+                sys.exit("--mins не может быть отрицательным.")
+            trimmed = _close_open_sessions(t, now_dt)
             t["state"] = "done"
-            t["finished"] = now()
+            t["finished"] = _iso(now_dt)
+            t["paused"] = False
             if args.commit:
                 t["commit"] = args.commit
-            msg = f"{t['id']} готов"
+            if args.mins is not None:
+                t["active_minutes_override"] = args.mins
+            msg = f"{t['id']} готов" + (" (простой обрезан)" if trimmed else "")
         elif args.cmd == "fail":
+            trimmed = _close_open_sessions(t, now_dt)
             t["state"] = "failed"
-            t["finished"] = now()
+            t["finished"] = _iso(now_dt)
+            t["paused"] = False
             t["note"] = args.reason
-            if state.effort_need(t):
-                # Следующая попытка — ступенью выше: две попытки на этом уровне
-                # упёрлись в одно и то же. «Нужно решение» (wait) уровень не трогает.
-                t["effort"]["bump"] = int(t["effort"].get("bump") or 0) + 1
-            msg = f"{t['id']} упал: {args.reason}"
-            if state.effort_need(t):
-                msg += f"; следующая попытка — на усилии {state.effort_need(t, state.effort_floor(data))}"
+            msg = f"{t['id']} упал: {args.reason}" + (" (простой обрезан)" if trimmed else "")
         elif args.cmd == "answer":
             t.pop("ask", None)
             t["note"] = "решение: " + args.reason
             msg = f"{t['id']}: ответ записан, тикет снова можно запускать"
         else:  # wait
+            _close_open_sessions(t, now_dt)
             t["state"] = "todo"
+            t["paused"] = False
             t.pop("started", None)
             t["note"] = "ждёт решения: " + args.reason
             # Вопрос с вариантами — для дашборда и для окна, которое спросит человека.
-            t["ask"] = {"question": args.reason, "options": args.option, "at": now()}
+            t["ask"] = {"question": args.reason, "options": args.option, "at": _iso(now_dt)}
             msg = f"{t['id']} ждёт решения человека"
-        write(path, data)
+
+        write(path, data, render=do_render)
         print(msg)
 
 

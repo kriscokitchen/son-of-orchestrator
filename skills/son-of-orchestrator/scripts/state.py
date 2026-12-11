@@ -1,13 +1,13 @@
-"""Состояние прогона: чтение status.json, итерации, метрики, волны.
+"""Состояние прогона: чтение status.json, валидация, время, итерации, метрики, волны.
 
-Общий модуль для dashboard.py, waves.py и migrate.py — чтобы рунбук, дашборд и
-миграция считали одно и то же одним кодом.
+Общий модуль для status.py, dashboard.py, waves.py и migrate.py — чтобы рунбук,
+дашборд и миграция считали одно и то же одним кодом.
 
 Читает и новую раскладку (.orchestrator/iterations/iN/), и старую, в которой
 проект жил до итераций: у тикета или требования нет поля iteration — значит,
 первая итерация; отчёт прошлой итерации лежит ключом report_iN прямо в
-status.json; файлы тикетов лежат в .orchestrator/tickets/. Мигрировать проект,
-чтобы им пользоваться, не нужно.
+status.json; файлы тикетов лежат в .orchestrator/tickets/. Устаревшие поля
+(effort, effort_floor из v2.x) тихо игнорируются.
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import json
 import pathlib
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 
 PHASES = [
     "Проверка окружения",
@@ -29,6 +29,9 @@ PHASES = [
 TICKET_STATES = ("todo", "doing", "done", "failed")
 ALL = "*"  # deps: ["*"] — после всех остальных тикетов этой итерации
 NOFILES = "\0нет списка файлов"  # метка «пересечение не проверить»
+
+IDLE_CAP_MIN = 30    # простой > 30 мин считаем сном или выключением ПК
+IDLE_GRACE_MIN = 5   # при обрезке сна сессия закрывается на last_ping + 5 мин
 
 
 def orch(root: pathlib.Path) -> pathlib.Path:
@@ -44,6 +47,65 @@ def load(root: pathlib.Path) -> dict:
     except json.JSONDecodeError as exc:
         sys.exit(f"{path} повреждён: {exc}")
     return data
+
+
+def validate(data) -> list[str]:
+    """Проверяет целостность status.json. Пустой список — ошибок нет.
+
+    Устаревшие поля вроде effort и effort_floor из v2.x тихо игнорируются.
+    """
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["status.json должен быть объектом (dict)"]
+
+    phase = data.get("phase")
+    if phase is not None:
+        if not isinstance(phase, dict):
+            errors.append("phase должен быть объектом")
+        else:
+            cur = phase.get("current")
+            if cur is not None:
+                if isinstance(cur, bool) or not isinstance(cur, int) or not (0 <= cur < len(PHASES)):
+                    errors.append(f"phase.current={cur!r} вне диапазона 0..{len(PHASES) - 1}")
+
+    tickets = data.get("tickets")
+    if not isinstance(tickets, list):
+        errors.append("tickets должен быть списком")
+    else:
+        seen_t: set[str] = set()
+        for idx, t in enumerate(tickets):
+            if not isinstance(t, dict):
+                errors.append(f"tickets[{idx}] должен быть объектом")
+                continue
+            tid = t.get("id")
+            if not isinstance(tid, str) or not tid.strip():
+                errors.append(f"tickets[{idx}] без строкового id")
+            elif tid in seen_t:
+                errors.append(f"дубль id тикета: {tid}")
+            else:
+                seen_t.add(tid)
+            st = t.get("state")
+            if st is not None and st not in TICKET_STATES:
+                errors.append(f"тикет {tid or idx}: недопустимое состояние {st!r}")
+
+    reqs = data.get("requirements")
+    if not isinstance(reqs, list):
+        errors.append("requirements должен быть списком")
+    else:
+        seen_r: set[str] = set()
+        for idx, r in enumerate(reqs):
+            if not isinstance(r, dict):
+                errors.append(f"requirements[{idx}] должен быть объектом")
+                continue
+            rid = r.get("id")
+            if not isinstance(rid, str) or not rid.strip():
+                errors.append(f"requirements[{idx}] без строкового id")
+            elif rid in seen_r:
+                errors.append(f"дубль id требования: {rid}")
+            else:
+                seen_r.add(rid)
+
+    return errors
 
 
 def it_of(item: dict) -> int:
@@ -85,7 +147,10 @@ def titles(root: pathlib.Path, data: dict) -> dict:
     if isinstance(meta, dict):
         for k, v in meta.items():
             if isinstance(v, dict) and v.get("title"):
-                out[int(k)] = v["title"]
+                try:
+                    out[int(k)] = v["title"]
+                except (TypeError, ValueError):
+                    pass
     spec = orch(root) / "spec.md"
     if spec.exists():
         for m in re.finditer(r"^# Итерация (\d+)\s*[—-]\s*(.+?)\s*$",
@@ -126,23 +191,169 @@ def ticket_file(root: pathlib.Path, tid: str) -> pathlib.Path | None:
 
 # ── время ────────────────────────────────────────────────────────────────────
 
-def _ts(s):
+def _ts(s) -> datetime | None:
     if not s:
         return None
+    if isinstance(s, datetime):
+        return s
     try:
         return datetime.fromisoformat(str(s))
     except ValueError:
         return None
 
 
-def minutes(t: dict):
-    """Сколько шёл тикет, в минутах. Смешанные метки с поясом и без — сравниваем без пояса."""
-    a, b = _ts(t.get("started")), _ts(t.get("finished"))
-    if not a or not b:
-        return None
+def _now(now_dt: datetime | str | None = None) -> datetime:
+    if now_dt is None:
+        return datetime.now().astimezone()
+    parsed = _ts(now_dt)
+    return parsed if parsed is not None else datetime.now().astimezone()
+
+
+def _align(a: datetime, b: datetime) -> tuple[datetime, datetime]:
+    """Приводит пару меток к одному виду, если одна с поясом, а другая без."""
     if (a.tzinfo is None) != (b.tzinfo is None):
-        a, b = a.replace(tzinfo=None), b.replace(tzinfo=None)
-    return max(0, round((b - a).total_seconds() / 60))
+        return a.replace(tzinfo=None), b.replace(tzinfo=None)
+    return a, b
+
+
+def _merge_intervals(intervals: list[tuple[datetime, datetime]]) -> list[tuple[datetime, datetime]]:
+    if not intervals:
+        return []
+    has_aware = any(a.tzinfo is not None or b.tzinfo is not None for a, b in intervals)
+    has_naive = any(a.tzinfo is None or b.tzinfo is None for a, b in intervals)
+    clean: list[tuple[datetime, datetime]] = []
+    for a, b in intervals:
+        if has_aware and has_naive:
+            a, b = a.replace(tzinfo=None), b.replace(tzinfo=None)
+        if b < a:
+            b = a
+        clean.append((a, b))
+    ordered = sorted(clean, key=lambda x: x[0])
+    merged = [ordered[0]]
+    for st, en in ordered[1:]:
+        pst, pen = merged[-1]
+        if st <= pen:
+            if en > pen:
+                merged[-1] = (pst, en)
+        else:
+            merged.append((st, en))
+    return merged
+
+
+def close_stale_session(sess: dict, now_dt: datetime | str | None = None) -> bool:
+    """Если открытая сессия простаивает дольше IDLE_CAP_MIN, обрезает её на last_ping + IDLE_GRACE_MIN."""
+    if not isinstance(sess, dict) or sess.get("end") is not None:
+        return False
+    lp = _ts(sess.get("last_ping")) or _ts(sess.get("start"))
+    if lp is None:
+        return False
+    cur = _now(now_dt)
+    lp_a, cur_a = _align(lp, cur)
+    if (cur_a - lp_a) > timedelta(minutes=IDLE_CAP_MIN):
+        grace = lp + timedelta(minutes=IDLE_GRACE_MIN)
+        grace_a, cur_cmp = _align(grace, cur)
+        end_dt = cur if cur_cmp < grace_a else grace
+        sess["end"] = end_dt.isoformat(timespec="seconds")
+        sess["trimmed"] = True
+        return True
+    return False
+
+
+def ticket_intervals(t: dict, now_dt: datetime | str | None = None) -> list[tuple[datetime, datetime]]:
+    """Активные интервалы тикета (start, end) с защитой открытой сессии от сна ПК."""
+    cur = _now(now_dt)
+    sessions = t.get("sessions")
+    if isinstance(sessions, list) and sessions:
+        out: list[tuple[datetime, datetime]] = []
+        for s in sessions:
+            if not isinstance(s, dict):
+                continue
+            st = _ts(s.get("start"))
+            if st is None:
+                continue
+            if s.get("end") is not None:
+                en = _ts(s.get("end"))
+                if en is None:
+                    continue
+            else:
+                lp = _ts(s.get("last_ping")) or st
+                cap = lp + timedelta(minutes=IDLE_CAP_MIN)
+                cur_a, cap_a = _align(cur, cap)
+                en = cur if cur_a <= cap_a else cap
+            st, en = _align(st, en)
+            if en < st:
+                en = st
+            out.append((st, en))
+        return out
+
+    # Обратная совместимость со старыми status.json v2.x без sessions
+    a, b = _ts(t.get("started")), _ts(t.get("finished"))
+    if a and b:
+        a, b = _align(a, b)
+        if b < a:
+            b = a
+        return [(a, b)]
+    return []
+
+
+def _override_minutes(t: dict) -> int | None:
+    ovr = t.get("active_minutes_override")
+    if ovr is None or isinstance(ovr, bool):
+        return None
+    try:
+        return max(0, int(round(float(ovr))))
+    except (TypeError, ValueError):
+        return None
+
+
+def active_minutes(t: dict, now_dt: datetime | str | None = None) -> int | None:
+    """Активные минуты работы над тикетом (с учётом явного переопределения и обрезки сна)."""
+    ovr = _override_minutes(t)
+    if ovr is not None:
+        return ovr
+    ivs = ticket_intervals(t, now_dt)
+    if not ivs:
+        return None
+    merged = _merge_intervals(ivs)
+    total_sec = sum((en - st).total_seconds() for st, en in merged)
+    return max(0, round(total_sec / 60))
+
+
+def minutes(t: dict, now_dt: datetime | str | None = None) -> int | None:
+    """Алиас на active_minutes(t) для обратной совместимости."""
+    return active_minutes(t, now_dt)
+
+
+def union_minutes(tickets: list[dict], now_dt: datetime | str | None = None) -> int:
+    """Реальное настенное время разработки по объединению интервалов без двойного счёта волн."""
+    cur = _now(now_dt)
+    all_ivs: list[tuple[datetime, datetime]] = []
+    extra_min = 0
+    for t in tickets:
+        ovr = _override_minutes(t)
+        ivs = ticket_intervals(t, cur)
+        if ovr is not None:
+            if ivs:
+                anchor = min(st for st, _ in ivs)
+                all_ivs.append((anchor, anchor + timedelta(minutes=ovr)))
+            else:
+                extra_min += ovr
+        else:
+            all_ivs.extend(ivs)
+    merged = _merge_intervals(all_ivs)
+    total_sec = sum((en - st).total_seconds() for st, en in merged)
+    return max(0, round(total_sec / 60) + extra_min)
+
+
+def agent_minutes(tickets: list[dict], now_dt: datetime | str | None = None) -> int:
+    """Суммарное время работы агентов по списку тикетов."""
+    cur = _now(now_dt)
+    total = 0
+    for t in tickets:
+        m = active_minutes(t, cur)
+        if m is not None:
+            total += m
+    return total
 
 
 # ── волны ────────────────────────────────────────────────────────────────────
@@ -196,7 +407,7 @@ def waves(data: dict, it: int | None = None) -> dict:
                 errors.append(f"{t['id']} зависит от {d}, а такого тикета нет")
         deps[t["id"]] = inner
 
-    level, state = {}, {}
+    level = {}
 
     def depth(tid, path=()):
         if tid in level:
@@ -282,49 +493,6 @@ def clash(a: dict, b: dict) -> list:
     return overlap(a.get("files"), b.get("files"))
 
 
-LEVELS = ("low", "medium", "high", "xhigh", "max")
-CEILING = "xhigh"  # выше после падения не поднимаем: max — только по слову человека
-DESIGN = "high"  # дизайн — направление, тикеты с интерфейсом, финиш — не ниже этого
-DESIGN_PHASES = (3, 6)  # Фаза 3 — направление, Фаза 6 — финишная проработка
-
-
-def effort_floor(data: dict) -> str | None:
-    """Уровень, на котором работает человек (status.py floor на Фазе 4). Ниже него
-    тикет не опускается: правила нарезки поднимают уровень, а не снижают выбор
-    человека. Выше xhigh не держим — max в сессии живёт до её конца и в пол
-    всех тикетов не годится."""
-    f = data.get("effort_floor")
-    if f not in LEVELS:
-        return None
-    return LEVELS[min(LEVELS.index(f), LEVELS.index(CEILING))]
-
-
-def effort_need(t: dict, floor: str | None = None) -> str | None:
-    """Уровень усилия, на котором тикет должен идти сейчас.
-
-    Каждое падение поднимает его на ступень (`bump` пишет status.py fail), но
-    не выше xhigh. Уровень, назначенный выше потолка, — решение человека, его
-    не трогаем. Ниже пола (effort_floor) не опускается, тикет с интерфейсом
-    (`design: true`) — ниже high. У тикетов, нарезанных до 2.2, уровня нет — None.
-    """
-    e = t.get("effort") or {}
-    lvl = e.get("level")
-    if lvl not in LEVELS:
-        return None
-    i, top = LEVELS.index(lvl), LEVELS.index(CEILING)
-    need = max(i, min(i + int(e.get("bump") or 0), top))
-    if floor in LEVELS:
-        need = max(need, LEVELS.index(floor))
-    if t.get("design"):
-        need = max(need, LEVELS.index(DESIGN))
-    return LEVELS[need]
-
-
-def effort_below(have: str | None, need: str | None) -> bool:
-    """Окно идёт ниже нужного. Неизвестный уровень окна — не «ниже»: проверить нечем."""
-    return have in LEVELS and need in LEVELS and LEVELS.index(have) < LEVELS.index(need)
-
-
 def asking(t: dict) -> bool:
     """Тикет ждёт решения человека: вопрос записан командой wait и ещё не снят."""
     return bool((t.get("ask") or {}).get("question")) and t.get("state") in (None, "todo")
@@ -351,7 +519,7 @@ def ready(data: dict, it: int, deps: dict | None = None) -> dict:
         extra = [d for d in raw if d != ALL and d not in deps.get(t["id"], [])]
         return list(deps.get(t["id"], [])) + extra
 
-    now, held, ask = [], [], []
+    now_list, held, ask = [], [], []
     for t in mine:
         if t.get("state") not in (None, "todo"):
             continue
@@ -363,22 +531,24 @@ def ready(data: dict, it: int, deps: dict | None = None) -> dict:
         waiting = [d for d in all_deps(t) if d not in every or every[d].get("state") != "done"]
         if waiting:
             continue
-        busy = [(o["id"], clash(t, o)) for o in doing + now]
+        busy = [(o["id"], clash(t, o)) for o in doing + now_list]
         busy = [(o, f) for o, f in busy if f]
         if busy:
             unknown = busy[0][1] == [NOFILES]
             held.append({"ticket": t["id"], "by": busy[0][0],
                          "files": [] if unknown else busy[0][1], "unknown": unknown})
         else:
-            now.append(t)
-    return {"now": [t["id"] for t in now], "held": held,
+            now_list.append(t)
+    return {"now": [t["id"] for t in now_list], "held": held,
             "doing": [t["id"] for t in doing], "asking": ask}
 
 
 # ── метрики ──────────────────────────────────────────────────────────────────
 
 def metrics(data: dict, it: int | None = None) -> dict:
-    it = current(data) if it is None else it
+    cur_it = current(data)
+    it = cur_it if it is None else it
+    now_dt = _now()
     tickets = [t for t in data.get("tickets", []) if it_of(t) == it]
     reqs = [r for r in data.get("requirements", []) if it_of(r) == it]
 
@@ -391,16 +561,20 @@ def metrics(data: dict, it: int | None = None) -> dict:
 
     phase = data.get("phase", {}) or {}
     cur = phase.get("current")
-    if it < current(data):
+    if it < cur_it:
         cur = len(PHASES)  # прошлая итерация пройдена целиком
 
-    mins = [minutes(t) for t in tickets if t.get("state") == "done"]
-    mins = [m for m in mins if m is not None]
+    per_min = {t["id"]: active_minutes(t, now_dt) for t in tickets}
+    done_mins = [per_min[t["id"]] for t in tickets if t.get("state") == "done" and per_min[t["id"]] is not None]
+    trimmed = [t["id"] for t in tickets if any(
+        isinstance(s, dict) and s.get("trimmed") for s in (t.get("sessions") or [])
+    )]
 
     return {
         "iteration": it,
         "phase_current": cur,
-        "phase_name": phase.get("name") if it == current(data) else "Итерация закрыта",
+        "phase_sub": phase.get("sub") if it == cur_it else None,
+        "phase_name": phase.get("name") if it == cur_it else "Итерация закрыта",
         "phase_names": PHASES,
         "tickets_total": total,
         "tickets_by_state": by_state,
@@ -418,13 +592,18 @@ def metrics(data: dict, it: int | None = None) -> dict:
         if (len(scored) - pending) > 0 else None,
         "checks_total": len(checks),
         "checks_pass": sum(1 for c in checks if c.get("state") == "pass"),
-        "minutes": {t["id"]: minutes(t) for t in tickets},
-        "minutes_median": sorted(mins)[len(mins) // 2] if mins else None,
+        "minutes": per_min,
+        "minutes_median": sorted(done_mins)[len(done_mins) // 2] if done_mins else None,
+        "wall_minutes": union_minutes(tickets, now_dt),
+        "agent_minutes": agent_minutes(tickets, now_dt),
+        "trimmed_tickets": trimmed,
+        "approval": data.get("approval"),
     }
 
 
 def snapshot(root: pathlib.Path, data: dict) -> dict:
-    """Всё, что нужно странице: метрики и волны по каждой итерации."""
+    """Всё, что нужно странице: метрики, волны и общее время проекта."""
+    now_dt = _now()
     names = titles(root, data)
     reps = reports(root, data)
     per = {}
@@ -435,8 +614,13 @@ def snapshot(root: pathlib.Path, data: dict) -> dict:
             "waves": waves(data, it),
             "report": reps.get(it),
         }
-    # Уровень, нужный тикету сейчас, считается здесь, а не в странице: правило
-    # подъёма после падения живёт в одном месте — effort_need.
-    floor = effort_floor(data)
-    need = {t["id"]: effort_need(t, floor) for t in data.get("tickets", []) if effort_need(t)}
-    return {"current": current(data), "iterations": per, "effort": need}
+    all_tickets = data.get("tickets", [])
+    return {
+        "current": current(data),
+        "iterations": per,
+        "project_time": {
+            "wall_minutes": union_minutes(all_tickets, now_dt),
+            "agent_minutes": agent_minutes(all_tickets, now_dt),
+        },
+        "approval": data.get("approval"),
+    }

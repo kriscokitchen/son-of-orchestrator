@@ -16,6 +16,7 @@ deps и files ошибиться не может.
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import sys
 from datetime import datetime
@@ -26,19 +27,18 @@ import state  # noqa: E402
 MARK = {"done": "готов", "doing": "в работе", "failed": "упал"}
 
 
-def here() -> str:
-    """Путь к скриптам навыка так, как его наберёт человек: с ~ вместо домашней папки."""
+def here(root: pathlib.Path | None = None) -> str:
+    """Путь к скриптам навыка: относительный, если внутри проекта, иначе с ~."""
     p = pathlib.Path(__file__).resolve().parent
+    if root is not None:
+        try:
+            return p.relative_to(root.resolve()).as_posix()
+        except ValueError:
+            pass
     try:
-        return "~/" + str(p.relative_to(pathlib.Path.home()))
+        return "~/" + p.relative_to(pathlib.Path.home()).as_posix()
     except ValueError:
         return str(p)
-
-
-def effort_tag(t: dict, floor: str | None) -> str:
-    """«   усилие xhigh» — у тикетов, нарезанных с 2.2; у старых пусто."""
-    need = state.effort_need(t, floor)
-    return f"   усилие {need}" if need else ""
 
 
 def files_phrase(files: list) -> str:
@@ -46,12 +46,18 @@ def files_phrase(files: list) -> str:
     return shown + (f" и ещё {len(files) - 2}" if len(files) > 2 else "")
 
 
+def _is_waiting_approval(data: dict) -> bool:
+    appr = data.get("approval")
+    return isinstance(appr, dict) and appr.get("state") == "waiting"
+
+
 def render(root: pathlib.Path, data: dict, plan: dict) -> str:
     it = plan["iteration"]
     every = {t["id"]: t for t in data.get("tickets", [])}
     title = state.titles(root, data).get(it)
     tools = data.get("tools") or {}
-    floor = state.effort_floor(data)
+    scripts_dir = here(root)
+    waiting_approval = _is_waiting_approval(data)
     out = []
     add = out.append
 
@@ -61,9 +67,25 @@ def render(root: pathlib.Path, data: dict, plan: dict) -> str:
         "Руками не править: поменялись зависимости или файлы тикетов — пересобрать.")
     add("")
     add("```")
-    add(f"python3 {here()}/waves.py")
+    add(f"python3 {scripts_dir}/waves.py")
     add("```")
     add("")
+
+    if waiting_approval:
+        appr = data["approval"]
+        add("## ЖДЁТ СОГЛАСОВАНИЯ")
+        add("")
+        add(f"Проект на паузе: ждём **{appr.get('who') or 'участника'}** — {appr.get('what') or 'согласования'}.")
+        if appr.get("file"):
+            add(f"Файл: `{appr['file']}`.")
+        qs = [q for q in (appr.get("questions") or []) if q]
+        if qs:
+            add("")
+            for idx, q in enumerate(qs, 1):
+                add(f"{idx}. {q}")
+        add("")
+        add(f"Снять паузу после ответа: `python3 {scripts_dir}/status.py unhold \"ответ\"`.")
+        add("")
 
     if plan["errors"] or plan["conflicts"]:
         add("## Ошибки нарезки — поправить до запуска")
@@ -79,12 +101,6 @@ def render(root: pathlib.Path, data: dict, plan: dict) -> str:
     add("Каждый тикет — в отдельном окне агента, в корне проекта: вставить строку "
         "запуска. Первым делом окно смотрит свой тикет через `status.py show` и `git log`.")
     add("")
-    if any(state.effort_need(t) for t in every.values() if state.it_of(t) == it):
-        add("У тикета указано усилие — уровень, на котором окно должно работать. Окно ниже "
-            "нужного тикет не начнёт и скажет, как поднять. Поднимать только для окна: "
-            "`/effort` → уровень → клавиша `s`; набранное текстом `/effort xhigh` "
-            "сохранится по умолчанию для всех окон.")
-        add("")
     if tools.get("check"):
         add(f"Проверка проекта, которую прогоняет каждый тикет: `{tools['check']}`.")
     if tools.get("shots"):
@@ -97,10 +113,13 @@ def render(root: pathlib.Path, data: dict, plan: dict) -> str:
     r = plan["ready"]
     add("## Можно запустить сейчас")
     add("")
-    if r["now"]:
+    if waiting_approval:
+        add("Запуск и авто-раздача приостановлены: проект ждёт согласования (см. баннер выше).")
+        add("")
+    elif r["now"]:
         add("```")
         for tid in r["now"]:
-            add(f"{tid}  {every[tid].get('title', '')}{effort_tag(every[tid], floor)}")
+            add(f"{tid}  {every[tid].get('title', '')}")
             add(f"     /son-of-orchestrator {tid}")
             add("")
         out[-1] = "```"
@@ -147,7 +166,7 @@ def render(root: pathlib.Path, data: dict, plan: dict) -> str:
             mark = MARK.get(t.get("state"))
             ds = plan["deps"][tid]
             after = f"   (после {', '.join(ds)})" if ds else ""
-            add(f"{tid}  {t.get('title', '')}{after}{effort_tag(t, floor)}" + (f"   — {mark}" if mark else ""))
+            add(f"{tid}  {t.get('title', '')}{after}" + (f"   — {mark}" if mark else ""))
             add(f"     /son-of-orchestrator {tid}")
             add("")
         out[-1] = "```"
@@ -189,7 +208,7 @@ def render(root: pathlib.Path, data: dict, plan: dict) -> str:
     add("## Дашборд")
     add("")
     add("```")
-    add(f"python3 {here()}/dashboard.py --serve")
+    add(f"python3 {scripts_dir}/dashboard.py --serve")
     add("```")
     add("")
     add("Когда все тикеты итерации закрыты — в любом окне написать «финиш».")
@@ -201,10 +220,22 @@ def waves_word(n: int) -> str:
     return f"{n} " + ("волн" if 11 <= m <= 14 else "волна" if k == 1 else "волны" if 2 <= k <= 4 else "волн")
 
 
-def report(plan: dict, every: dict, paused: bool = False, floor: str | None = None) -> None:
+def report(plan: dict, every: dict, paused: bool = False, approval: dict | None = None) -> None:
     it = plan["iteration"]
     print(f"итерация {it}: {sum(len(w) for w in plan['waves'])} тикетов, "
           f"{waves_word(len(plan['waves']))}")
+    waiting_approval = isinstance(approval, dict) and approval.get("state") == "waiting"
+    if waiting_approval:
+        who = approval.get("who") or "участника"
+        what = approval.get("what") or ""
+        print("  ============================================================")
+        print(f"  ЖДЁТ СОГЛАСОВАНИЯ: {who}" + (f" — {what}" if what else ""))
+        if approval.get("file"):
+            print(f"  файл: {approval['file']}")
+        for idx, q in enumerate(approval.get("questions") or [], 1):
+            print(f"    {idx}. {q}")
+        print("  авто-раздача приостановлена до снятия паузы (status.py unhold)")
+        print("  ============================================================")
     for n, group in enumerate(plan["waves"], 1):
         cells = []
         for tid in group:
@@ -212,12 +243,10 @@ def report(plan: dict, every: dict, paused: bool = False, floor: str | None = No
             cells.append(f"{tid}{mark}")
         print(f"  волна {n}: {'  '.join(cells)}")
     r = plan["ready"]
-    print("  можно сейчас: " + (", ".join(
-        tid + (f" ({state.effort_need(every[tid], floor)})" if state.effort_need(every[tid]) else "")
-        for tid in r["now"]) or "ничего"))
-    if not floor and any(state.effort_need(t) for t in every.values() if state.it_of(t) == it):
-        print("  НИЖНЯЯ СТУПЕНЬ НЕ ЗАПИСАНА: тикеты пойдут по правилам нарезки, даже ниже уровня, "
-              "на котором работает человек. В основном окне — status.py floor")
+    if waiting_approval:
+        print("  можно сейчас: приостановлено (ждёт согласования)")
+    else:
+        print("  можно сейчас: " + (", ".join(r["now"]) or "ничего"))
     for h in r["held"]:
         why = "нет списка файлов" if h.get("unknown") else "общие файлы " + ", ".join(h["files"])
         print(f"  {h['ticket']} ждёт {h['by']}: {why}")
@@ -255,11 +284,14 @@ def main() -> None:
     if not plan["waves"]:
         sys.exit(f"В итерации {plan['iteration']} нет тикетов.")
 
-    report(plan, every, bool((data.get("background") or {}).get("waiting")), state.effort_floor(data))
+    report(plan, every, bool((data.get("background") or {}).get("waiting")), data.get("approval"))
     if not args.dry:
         out = pathlib.Path(args.out) if args.out else state.orch(root) / "runbook.md"
         out.write_text(render(root, data, plan), encoding="utf-8")
         print(f"рунбук: {out}")
+        if os.environ.get("SOFO_NO_RENDER") != "1":
+            import dashboard
+            dashboard.render_safe(root, data)
     sys.exit(1 if plan["errors"] or plan["conflicts"] else 0)
 
 
