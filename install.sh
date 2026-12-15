@@ -44,12 +44,13 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -n "$DIR" ]; then
-  DEST="$DIR/$NAME"
+  SKILLS="$DIR"
 elif [ "$SCOPE" = "project" ]; then
-  DEST="$PWD/.claude/skills/$NAME"
+  SKILLS="$PWD/.claude/skills"
 else
-  DEST="$HOME/.claude/skills/$NAME"
+  SKILLS="$HOME/.claude/skills"
 fi
+DEST="$SKILLS/$NAME"
 
 command -v curl >/dev/null 2>&1 || { echo "Нужен curl, его нет в системе." >&2; exit 1; }
 command -v tar  >/dev/null 2>&1 || { echo "Нужен tar, его нет в системе." >&2; exit 1; }
@@ -75,7 +76,6 @@ SRC=$(find "$TMP" -maxdepth 3 -type d -path "*/skills/$NAME" | head -1)
 # читает каждую папку с SKILL.md как навык, и отодвинутая копия со старым
 # описанием срабатывала бы вместо новой. Копии уходят в skill-backups/ рядом с
 # папкой навыков.
-SKILLS=$(dirname "$DEST")
 BACKUPS="$(dirname "$SKILLS")/skill-backups"
 
 # Свободное имя: две установки в одну секунду дали бы одно и то же, и mv вложил
@@ -86,28 +86,40 @@ free() {
   echo "$P"
 }
 
-# Копии, которые прошлые версии установщика оставили прямо в папке навыков.
-for OLD in "$SKILLS/$NAME".backup-*; do
-  [ -d "$OLD" ] || continue
-  mkdir -p "$BACKUPS"
-  TO=$(free "$BACKUPS/$(basename "$OLD")")
-  mv "$OLD" "$TO"
-  echo "Старая копия убрана из папки навыков: $TO"
-done
+install_one() {
+  SNAME="$1"
+  SSRC=$(find "$TMP" -maxdepth 3 -type d -path "*/skills/$SNAME" | head -1)
+  [ -n "$SSRC" ] && [ -f "$SSRC/SKILL.md" ] || return 0
+  SDEST="$SKILLS/$SNAME"
 
-if [ -e "$DEST" ]; then
-  mkdir -p "$BACKUPS"
-  BACKUP=$(free "$BACKUPS/$NAME.backup-$(date +%Y%m%d-%H%M%S)")
-  mv "$DEST" "$BACKUP"
-  echo "Прежняя версия отодвинута: $BACKUP"
-fi
+  for OLD in "$SKILLS/$SNAME".backup-*; do
+    [ -d "$OLD" ] || continue
+    mkdir -p "$BACKUPS"
+    TO=$(free "$BACKUPS/$(basename "$OLD")")
+    mv "$OLD" "$TO"
+    echo "Старая копия убрана из папки навыков: $TO"
+  done
 
-mkdir -p "$(dirname "$DEST")"
-cp -R "$SRC" "$DEST"
+  if [ -e "$SDEST" ]; then
+    mkdir -p "$BACKUPS"
+    BACKUP=$(free "$BACKUPS/$SNAME.backup-$(date +%Y%m%d-%H%M%S)")
+    mv "$SDEST" "$BACKUP"
+    echo "Прежняя версия отодвинута: $BACKUP"
+  fi
+
+  mkdir -p "$SKILLS"
+  cp -R "$SSRC" "$SDEST"
+}
+
+install_one "$NAME"
+install_one "code-review"
 
 PHASES=$(find "$DEST/phases" -name '*.md' 2>/dev/null | wc -l | tr -d ' ')
 echo
 echo "Готово: $DEST"
+if [ -f "$SKILLS/code-review/SKILL.md" ]; then
+  echo "В комплекте установлен: $SKILLS/code-review (/code-review)"
+fi
 echo "SKILL.md и файлов фаз: $PHASES"
 echo
 echo "Осталось два шага:"

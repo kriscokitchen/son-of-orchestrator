@@ -1,4 +1,4 @@
-# Установка навыка Son of Orchestrator для Windows PowerShell.
+﻿# Установка навыка Son of Orchestrator для Windows PowerShell.
 #
 #   irm https://raw.githubusercontent.com/kriscokitchen/son-of-orchestrator/main/install.ps1 | iex
 #
@@ -10,8 +10,9 @@
 
 $ErrorActionPreference = 'Stop'
 
+$OutputEncoding = [Text.Encoding]::UTF8
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
-try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 
 if ($PSVersionTable.PSVersion.Major -lt 5) {
     Write-Host 'Нужен PowerShell 5 или новее — в более старом нет Expand-Archive.'
@@ -71,26 +72,35 @@ try {
         return $p
     }
 
-    # Копии, которые прошлые версии установщика оставили прямо в папке навыков.
-    if (Test-Path $Skills) {
-        Get-ChildItem -Path $Skills -Directory -Filter "$Name.backup-*" | ForEach-Object {
-            if (-not (Test-Path $Backups)) { New-Item -ItemType Directory -Path $Backups -Force | Out-Null }
-            $To = Get-FreePath (Join-Path $Backups $_.Name)
-            Move-Item -Path $_.FullName -Destination $To
-            Write-Host "Старая копия убрана из папки навыков: $To"
+    function Install-OneSkill([string]$SkillName) {
+        $SkillSrc = Get-ChildItem -Path $Tmp -Recurse -Directory |
+            Where-Object { $_.Name -eq $SkillName -and (Test-Path (Join-Path $_.FullName 'SKILL.md')) } |
+            Select-Object -First 1
+        if (-not $SkillSrc) { return }
+
+        $SkillDest = Join-Path $Skills $SkillName
+        if (Test-Path $Skills) {
+            Get-ChildItem -Path $Skills -Directory -Filter "$SkillName.backup-*" | ForEach-Object {
+                if (-not (Test-Path $Backups)) { New-Item -ItemType Directory -Path $Backups -Force | Out-Null }
+                $To = Get-FreePath (Join-Path $Backups $_.Name)
+                Move-Item -Path $_.FullName -Destination $To
+                Write-Host "Старая копия убрана из папки навыков: $To"
+            }
         }
+
+        if (Test-Path $SkillDest) {
+            if (-not (Test-Path $Backups)) { New-Item -ItemType Directory -Path $Backups -Force | Out-Null }
+            $Backup = Get-FreePath (Join-Path $Backups ("$SkillName.backup-" + (Get-Date -Format 'yyyyMMdd-HHmmss')))
+            Move-Item -Path $SkillDest -Destination $Backup
+            Write-Host "Прежняя версия отодвинута: $Backup"
+        }
+
+        if (-not (Test-Path $Skills)) { New-Item -ItemType Directory -Path $Skills -Force | Out-Null }
+        Copy-Item -Path $SkillSrc.FullName -Destination $SkillDest -Recurse
     }
 
-    if (Test-Path $Dest) {
-        if (-not (Test-Path $Backups)) { New-Item -ItemType Directory -Path $Backups -Force | Out-Null }
-        $Backup = Get-FreePath (Join-Path $Backups ("$Name.backup-" + (Get-Date -Format 'yyyyMMdd-HHmmss')))
-        Move-Item -Path $Dest -Destination $Backup
-        Write-Host "Прежняя версия отодвинута: $Backup"
-    }
-
-    $Parent = Split-Path $Dest -Parent
-    if (-not (Test-Path $Parent)) { New-Item -ItemType Directory -Path $Parent -Force | Out-Null }
-    Copy-Item -Path $Src.FullName -Destination $Dest -Recurse
+    Install-OneSkill $Name
+    Install-OneSkill 'code-review'
 
     $PhasesDir = Join-Path $Dest 'phases'
     $Phases = 0
@@ -100,6 +110,10 @@ try {
 
     Write-Host ''
     Write-Host "Готово: $Dest"
+    $ReviewDest = Join-Path $Skills 'code-review'
+    if (Test-Path (Join-Path $ReviewDest 'SKILL.md')) {
+        Write-Host "В комплекте установлен: $ReviewDest (/code-review)"
+    }
     Write-Host "SKILL.md и файлов фаз: $Phases"
     Write-Host ''
     Write-Host 'Осталось два шага:'
