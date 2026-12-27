@@ -113,12 +113,20 @@ install_one() {
 
 install_one "$NAME"
 install_one "code-review"
+install_one "deep-research"
+install_one "research-visuals"
 
 PHASES=$(find "$DEST/phases" -name '*.md' 2>/dev/null | wc -l | tr -d ' ')
 echo
 echo "Готово: $DEST"
 if [ -f "$SKILLS/code-review/SKILL.md" ]; then
   echo "В комплекте установлен: $SKILLS/code-review (/code-review)"
+fi
+if [ -f "$SKILLS/deep-research/SKILL.md" ]; then
+  echo "В комплекте установлен: $SKILLS/deep-research (/deep-research)"
+fi
+if [ -f "$SKILLS/research-visuals/SKILL.md" ]; then
+  echo "В комплекте установлен: $SKILLS/research-visuals (/research-visuals)"
 fi
 echo "SKILL.md и файлов фаз: $PHASES"
 echo

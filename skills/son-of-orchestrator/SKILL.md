@@ -5,7 +5,7 @@ description: |
 license: Complete terms in LICENSE.txt
 ---
 
-# Son of Orchestrator (v3.1)
+# Son of Orchestrator (v3.2)
 
 Ведёт продиктованную идею до работающего результата. Человек отвечает на вопросы
 в начале и получает готовое: он не читает спецификации, не оценивает тикеты, не
@@ -30,7 +30,8 @@ Gemini CLI) без привязки к флагам усилия одного CL
 Навык самодостаточен: правила всех фаз — в `phases/`, скрипты — в `scripts/`.
 Единственная внешняя зависимость — `impeccable`. Навыки `to-spec`, `to-tickets`,
 `implement` из `mattpocock/skills` помечены `disable-model-invocation: true`,
-поэтому пайплайн на них не строится. `grilling` и `taste-me` опциональны.
+поэтому пайплайн на них не строится. `grilling`, `taste-me`, `deep-research`
+и `research-visuals` опциональны.
 
 ## Универсальная таблица возможностей (Capability Table)
 
@@ -73,7 +74,7 @@ Gemini CLI) без привязки к флагам усилия одного CL
 |---|---|---|
 | 0 | [phases/0-preflight.md](phases/0-preflight.md) | Резолв `<SCRIPTS>`, проверка `impeccable`, `status.py init`, дашборд |
 | 1 | [phases/1-interview.md](phases/1-interview.md) | Вопросы в три слоя, референсы, питч третьему лицу, триггер ресерча |
-| 1.5 | [phases/1.5-research.md](phases/1.5-research.md) | *(Опционально)* Ресерч API, тарифов, аналогов и тех-ограничений до спеки |
+| 1.5 | [phases/1.5-research.md](phases/1.5-research.md) | *(Опционально)* Ресерч API, тарифов, аналогов и тех-ограничений до спеки (`deep-research` + опциональный `research-visuals`) |
 | 2 | [phases/2-spec.md](phases/2-spec.md) | Спека или её дельта, `summary`, опциональный `hold` на согласование |
 | 3 | [phases/3-shape.md](phases/3-shape.md) | Визуальное направление (3 уровня показа), `/taste-me`, шрифты, движение |
 | 4 | [phases/4-tickets.md](phases/4-tickets.md) | Тикеты, инструменты проверки, прослеживаемость, волны, `status.py sync` |

@@ -101,6 +101,8 @@ try {
 
     Install-OneSkill $Name
     Install-OneSkill 'code-review'
+    Install-OneSkill 'deep-research'
+    Install-OneSkill 'research-visuals'
 
     $PhasesDir = Join-Path $Dest 'phases'
     $Phases = 0
@@ -113,6 +115,12 @@ try {
     $ReviewDest = Join-Path $Skills 'code-review'
     if (Test-Path (Join-Path $ReviewDest 'SKILL.md')) {
         Write-Host "В комплекте установлен: $ReviewDest (/code-review)"
+    }
+    foreach ($Extra in @('deep-research', 'research-visuals')) {
+        $ExtraDest = Join-Path $Skills $Extra
+        if (Test-Path (Join-Path $ExtraDest 'SKILL.md')) {
+            Write-Host "В комплекте установлен: $ExtraDest (/$Extra)"
+        }
     }
     Write-Host "SKILL.md и файлов фаз: $Phases"
     Write-Host ''

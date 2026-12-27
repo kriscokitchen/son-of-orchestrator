@@ -9,7 +9,7 @@
 собирает проект. Читать спецификации и код не нужно. Проект идёт кругами: после
 показа — следующая итерация по отзыву.
 
-Последняя версия — **3.1**. Что менялось от версии к версии — в разделе
+Последняя версия — **3.2**. Что менялось от версии к версии — в разделе
 [Версии](#версии).
 
 Работает кросс-харнесно и кросс-модельно: Claude Code, Google Antigravity,
@@ -268,8 +268,24 @@ open-weights).
 `skill-backups/`. Поставить конкретную версию — через `REF`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kriscokitchen/son-of-orchestrator/main/install.sh | REF=v3.1 sh
+curl -fsSL https://raw.githubusercontent.com/kriscokitchen/son-of-orchestrator/main/install.sh | REF=v3.2 sh
 ```
+
+### 3.2 — 27 декабря 2026
+
+- **Связка `/deep-research` + `/research-visuals` (без `GEMINI_API_KEY`).** В
+  репозиторий и установщики (`install.sh`, `install.ps1`) добавлены два
+  опциональных навыка-компаньона (`skills/deep-research/`,
+  `skills/research-visuals/`, Apache-2.0, адаптация из `google-gemini/demolab`).
+- **Обновлённая Фаза 1.5 (`phases/1.5-research.md`).** На Уровне A подключён
+  5-шаговый протокол `deep-research` (параллельные read-only потоки, проверка
+  первичных источников, защита от зависаний). Добавлен опциональный блок
+  визуального отчёта `research-visuals` через локальный HTML + inline SVG (2x
+  PNG) или встроенный `image-generator` — без блокировки перехода в спеку, без
+  внешних API-ключей и с пропуском на Уровне C (офлайн).
+- **Установщики и `VERSION` (`3.2.0`).** `install.sh` и `install.ps1` ставят
+  `deep-research` и `research-visuals` рядом с `son-of-orchestrator` и
+  `code-review` с сохранением бекапов в `skill-backups/`.
 
 ### 3.1 — 16 декабря 2026
 
@@ -405,3 +421,6 @@ curl -fsSL https://raw.githubusercontent.com/kriscokitchen/son-of-orchestrator/m
 ## Лицензия
 
 MIT, см. [LICENSE.txt](LICENSE.txt). Создано **KRISCO** (**Culture Of AI**).
+Навыки-компаньоны `skills/deep-research` и `skills/research-visuals` адаптированы
+из `google-gemini/demolab` под лицензией Apache-2.0 (см. `LICENSE` в каталогах
+этих навыков).

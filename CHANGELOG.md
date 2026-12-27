@@ -1,5 +1,21 @@
 # Что нового
 
+## 3.2 — 27 декабря 2026
+
+- В состав репозитория и установщиков (`install.sh`, `install.ps1`) добавлены
+  два опциональных навыка-компаньона (адаптация из `google-gemini/demolab`,
+  Apache-2.0, **без** `GEMINI_API_KEY`): **`/deep-research`**
+  (`skills/deep-research/`) и **`/research-visuals`**
+  (`skills/research-visuals/`).
+- На Фазе 1.5 (`phases/1.5-research.md`) на Уровне A подключён 5-шаговый
+  протокол `deep-research` (ориентация, параллельный сбор, первичные источники
+  с точными цитатами и защита от зависания потока) плюс опциональный блок
+  `research-visuals` (локальный HTML + inline SVG в 2x PNG или встроенный
+  `image-generator`; пропускается в офлайне Уровня C и при text-only запросах).
+- В `phases/0-preflight.md` и `SKILL.md` добавлены упоминания опциональных
+  `deep-research` и `research-visuals` без изменения контрактов, `status.py` и
+  маркеров `PLACEHOLDER: VERIFY_*`.
+
 ## 3.1 — 16 декабря 2026
 
 - В состав репозитория и установщиков (`install.sh`, `install.ps1`) включён
