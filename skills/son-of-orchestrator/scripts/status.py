@@ -29,6 +29,8 @@
     python3 status.py wave "итог" [--stop]     итог волны; в режиме ask — ждать ответа
     python3 status.py go                       человек ответил на итог волны: можно дальше
     python3 status.py phase 0..6|1.5 [--force] фаза текущей итерации (1.5 — ресерч)
+    python3 status.py check-update [--force] [--json]
+                                               проверить наличие новой версии навыка
 
 Путь к проекту — текущая папка или --root. Флаг --no-render или переменная
 SOFO_NO_RENDER=1 отключают перерисовку dashboard.html.
@@ -362,7 +364,28 @@ def main() -> None:
     ph.add_argument("n", help="номер фазы: 0..6 или 1.5 (ресерч)")
     ph.add_argument("--force", action="store_true", help="переключить фазу, даже если проект на hold")
 
+    cu = sub.add_parser("check-update")
+    cu.add_argument("--force", action="store_true", help="игнорировать 24ч кэш и проверить сейчас")
+    cu.add_argument("--json", action="store_true", help="вывести результат в JSON")
+
     args = ap.parse_args()
+
+    if args.cmd == "check-update":
+        import update_check
+        res = update_check.check_update(force=args.force)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        notice = update_check.format_notice(res)
+        if notice:
+            print(notice)
+        elif res["status"] == "up_to_date":
+            print(f"{res['skill']}: установлена актуальная версия v{res['local_version']}")
+        elif res["status"] == "disabled":
+            print(f"{res['skill']}: проверка обновлений отключена (KRISCO_NO_UPDATE_CHECK=1)")
+        else:
+            print(f"{res['skill']} v{res['local_version']}: реестр недоступен (офлайн или sandbox)")
+        return
 
     root = pathlib.Path(args.root).resolve()
     orch_dir = state.orch(root)
@@ -397,6 +420,13 @@ def main() -> None:
                 data["scripts"] = args.scripts.strip()
             write(path, data, render=do_render)
             print(f"инициализирован прогон: {data['project']} ({path})")
+        try:
+            import update_check
+            notice = update_check.maybe_notify_update()
+            if notice:
+                print(notice)
+        except Exception:
+            pass
         return
 
     with Lock(path.with_suffix(".lock")):
@@ -444,6 +474,14 @@ def main() -> None:
             data["phase"] = {"current": num, "name": state.PHASES[num], "started": now()}
             write(path, data, render=do_render)
             print(f"фаза {num}: {state.PHASES[num]}")
+            if num == 0:
+                try:
+                    import update_check
+                    notice = update_check.maybe_notify_update()
+                    if notice:
+                        print(notice)
+                except Exception:
+                    pass
             return
 
         if args.cmd == "hold":

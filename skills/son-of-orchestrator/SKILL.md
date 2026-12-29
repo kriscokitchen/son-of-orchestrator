@@ -5,7 +5,7 @@ description: |
 license: Complete terms in LICENSE.txt
 ---
 
-# Son of Orchestrator (v3.2)
+# Son of Orchestrator (v3.2.1)
 
 Ведёт продиктованную идею до работающего результата. Человек отвечает на вопросы
 в начале и получает готовое: он не читает спецификации, не оценивает тикеты, не
@@ -63,6 +63,7 @@ Gemini CLI) без привязки к флагам усилия одного CL
 | `/son-of-orchestrator итерация` | Следующий круг: фазы 1–5 по дельте, [phases/iteration.md](phases/iteration.md) |
 | `/son-of-orchestrator T25` | Один тикет: [phases/ticket-mode.md](phases/ticket-mode.md) |
 | `/son-of-orchestrator review` | Внеплановый инженерный и security `/code-review` по текущему диффу |
+| `/son-of-orchestrator update` | Принудительная проверка обновлений (`status.py check-update --force`) и актуализация навыка |
 | «финиш», «сдаём», «финиш итерации 3» | Фаза 6: [phases/6-finish.md](phases/6-finish.md) |
 
 ## Фазы
@@ -125,6 +126,7 @@ Gemini CLI) без привязки к флагам усилия одного CL
 | `fonts.mjs` | Проверка кириллицы по отрисовке (`check`) и плавная шкала размеров (`scale`). |
 | `probe.mjs` | Проверка поведения страницы (`text:`, `no:`, `click:`, `fill:`, `eval:`, ошибки консоли) на Chromium, запасной путь — `obscura`. |
 | `migrate.py` | Перевести проект старой раскладки в папки итераций. |
+| `update_check.py` | Тихая проверка новой версии навыка по единому реестру KRISCO (кэш 24ч, офлайн-безопасно, без телеметрии). |
 
 ## Что держит качество — и зачем
 
